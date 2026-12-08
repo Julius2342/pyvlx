@@ -16,13 +16,24 @@ class Heartbeat:
     """Class for sending heartbeats to API."""
 
     def __init__(
-        self, pyvlx: "PyVLX", interval: int = 30, load_all_states: bool = True
+        self,
+        pyvlx: "PyVLX",
+        interval: int = 30,
+        load_all_states: bool = True,
+        max_failed_pulses: int = 2,
     ):
-        """Initialize Heartbeat object."""
+        """Initialize Heartbeat object.
+
+        max_failed_pulses: number of consecutive failed pulses on an
+        established connection after which the connection is considered
+        stale and closed, so that the next pulse reconnects. 0 disables this.
+        """
         PYVLXLOG.debug("Heartbeat: initialize")
         self.pyvlx = pyvlx
         self.interval = interval
         self.load_all_states = load_all_states
+        self.max_failed_pulses = max_failed_pulses
+        self.failed_pulses = 0
         self.heartbeat_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
 
@@ -36,6 +47,33 @@ class Heartbeat:
                 await self.pulse()
             except (OSError, PyVLXException) as e:
                 PYVLXLOG.debug("Heartbeat: pulsing failed: %s", e)
+                self._handle_failed_pulse()
+            else:
+                self.failed_pulses = 0
+
+    def _handle_failed_pulse(self) -> None:
+        """Close a connection that is open but no longer answering.
+
+        If the KLF 200 stops responding (e.g. it rebooted, lost power or its API
+        froze) without the TCP connection being closed, the socket stays
+        half-open until the OS gives up on it, which can take minutes. During
+        that time pyvlx reports the gateway as connected, although every call
+        times out. Closing the connection lets the next pulse reconnect and
+        notifies listeners that the connection is gone.
+        """
+        if not self.pyvlx.connection.connected:
+            # Failure happened while (re)connecting, nothing stale to close.
+            self.failed_pulses = 0
+            return
+        self.failed_pulses += 1
+        if self.max_failed_pulses <= 0 or self.failed_pulses < self.max_failed_pulses:
+            return
+        PYVLXLOG.warning(
+            "Heartbeat: KLF 200 did not answer %s consecutive heartbeats, closing connection to force a reconnect",
+            self.failed_pulses,
+        )
+        self.failed_pulses = 0
+        self.pyvlx.connection.disconnect()
 
     async def start(self) -> None:
         """Start heartbeat. Does nothing if already running."""

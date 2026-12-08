@@ -208,3 +208,66 @@ class TestHeartbeat(IsolatedAsyncioTestCase):
         moving_gate.update_status.assert_not_called()
 
         sleep_mock.assert_awaited_once_with(0.5)
+
+
+class TestHeartbeatStaleConnection(IsolatedAsyncioTestCase):
+    """Test that a connected but unresponsive gateway gets disconnected."""
+
+    def setUp(self) -> None:
+        """Set up test fixtures."""
+        self.pyvlx = MagicMock(spec=PyVLX)
+        self.pyvlx.connection = MagicMock()
+        self.pyvlx.connection.connected = True
+        self.pyvlx.nodes = []
+
+    async def _run_pulses(self, heartbeat: Heartbeat, results: list[Exception | None]) -> None:
+        """Run the heartbeat loop for len(results) pulses with the given outcomes."""
+        outcomes = iter(results)
+
+        async def fake_pulse() -> None:
+            outcome = next(outcomes)
+            if outcome is not None:
+                raise outcome
+
+        sleeps = 0
+
+        async def fake_sleep(_: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > len(results):
+                raise asyncio.CancelledError
+
+        with (
+            patch.object(heartbeat, "pulse", side_effect=fake_pulse),
+            patch("pyvlx.heartbeat.asyncio.sleep", side_effect=fake_sleep),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await heartbeat._run()
+
+    async def test_disconnects_after_consecutive_failures(self) -> None:
+        """Test connection is closed after max_failed_pulses consecutive failures."""
+        heartbeat = Heartbeat(self.pyvlx, max_failed_pulses=2)
+        await self._run_pulses(heartbeat, [PyVLXException("timeout"), PyVLXException("timeout")])
+        self.pyvlx.connection.disconnect.assert_called_once_with()
+        self.assertEqual(heartbeat.failed_pulses, 0)
+
+    async def test_single_failure_does_not_disconnect(self) -> None:
+        """Test a single failed pulse followed by success keeps the connection."""
+        heartbeat = Heartbeat(self.pyvlx, max_failed_pulses=2)
+        await self._run_pulses(heartbeat, [PyVLXException("timeout"), None, PyVLXException("timeout")])
+        self.pyvlx.connection.disconnect.assert_not_called()
+        self.assertEqual(heartbeat.failed_pulses, 1)
+
+    async def test_failures_while_disconnected_are_not_counted(self) -> None:
+        """Test failures during reconnect attempts do not trigger disconnect."""
+        self.pyvlx.connection.connected = False
+        heartbeat = Heartbeat(self.pyvlx, max_failed_pulses=2)
+        await self._run_pulses(heartbeat, [OSError("refused"), OSError("refused"), OSError("refused")])
+        self.pyvlx.connection.disconnect.assert_not_called()
+        self.assertEqual(heartbeat.failed_pulses, 0)
+
+    async def test_disabled_when_max_failed_pulses_is_zero(self) -> None:
+        """Test the stale connection detection can be disabled."""
+        heartbeat = Heartbeat(self.pyvlx, max_failed_pulses=0)
+        await self._run_pulses(heartbeat, [PyVLXException("timeout")] * 5)
+        self.pyvlx.connection.disconnect.assert_not_called()
